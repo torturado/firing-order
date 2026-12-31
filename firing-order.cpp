@@ -320,7 +320,7 @@ struct EngineSpec {
 //  4. THE ENGINE SIMULATION
 // =============================================================================
 
-enum class Failure { None, OverRev, Overheat, ColdAbuse, Shock, Gearbox, Clutch };
+enum class Failure { None, OverRev, Overheat, ColdAbuse, Shock, Knock, Gearbox, Clutch };
 
 [[maybe_unused]] static const char* failureName(Failure f) {
     switch (f) {
@@ -328,6 +328,7 @@ enum class Failure { None, OverRev, Overheat, ColdAbuse, Shock, Gearbox, Clutch 
         case Failure::Overheat:  return "overheated";
         case Failure::ColdAbuse: return "cold abuse";
         case Failure::Shock:     return "drivetrain shock";
+        case Failure::Knock:     return "detonation";
         case Failure::Gearbox:   return "gearbox stripped";
         case Failure::Clutch:    return "clutch burnt";
         default:                 return "";
@@ -341,8 +342,9 @@ struct Telemetry {
     bool automatic = false, tcOn = true;
     double tempC = AMBIENT_C, oilTempC = AMBIENT_C;
     bool hardManual = false, engineBlown = false, gearboxBlown = false;
-    bool grinding = false, rodKnock = false, overheating = false, coldAbuse = false, clutchHot = false;
-    double engineHealth = 1, gearboxHealth = 1, clutchHealth = 1, clutchTemp = AMBIENT_C;
+    bool grinding = false, rodKnock = false, overheating = false, coldAbuse = false, clutchHot = false, clutchDump = false;
+    bool detonating = false, oilLow = false, valveFloat = false;
+    double engineHealth = 1, gearboxHealth = 1, clutchHealth = 1, clutchTemp = AMBIENT_C, clutchSurfTemp = AMBIENT_C, oilPressure = 0;
     Failure failure = Failure::None;
 };
 
@@ -373,6 +375,8 @@ public:
         if (hardManual) {
             automatic = false; shifting = swapped = false; queued = 0; bite = 1;
             launchHold = false; launchAssist = 0;
+            gearShaftW = gear > 0 ? wheel * ratio(gear) : omega;
+            syncTarget = 0; syncTimer = 0;
         } else if (engineHealth < 1 || gearboxHealth < 1 || clutchHealth < 1 || engineBlown || gearboxBlown || deadCyls > 0) {
             repair();
         }
@@ -382,13 +386,17 @@ public:
         engineBlown = gearboxBlown = false;
         lastFailure = Failure::None;
         deadCyls = 0; poppedOut = false;
-        clutchTemp = AMBIENT_C;
-        grindEnv = grindShowT = rodPulse = blowBang = blowRattle = 0;
-        coldAbusing = overheatingNow = false;
+        clutchTemp = clutchSurfC = AMBIENT_C;
+        clutchDisengaged = true; clutchDumpShowT = 0; clutchShockCooldown = 0;
+        gearShaftW = gear > 0 ? wheel * ratio(gear) : omega;
+        syncTarget = 0; syncTimer = 0; synchroCrunched = false;
+        grindEnv = grindShowT = rodPulse = blowBang = blowRattle = pingPulse = 0;
+        coldAbusing = overheatingNow = detonatingNow = oilLowNow = valveFloatNow = false;
+        oilPressureBar = 0;
         tempC = std::min(tempC, OPERATING_C);
         oilTempC = std::min(oilTempC, OPERATING_C);
         cold = coldFraction(tempC);
-        for (auto& c : cyls) c.fires = true;
+        for (auto& c : cyls) { c.fires = true; c.leak = 0; }
     }
     bool consumePopOut() { const bool p = poppedOut; poppedOut = false; return p; }
     void toggleIgnition()      { if (ignition) { ignition = false; starter = 0; } else start(); }
@@ -442,7 +450,7 @@ public:
     }
     Shift userShift(int dir) { userHold = 2.5; return shift(dir); }     // the automatic leaves the driver's choice alone for a bit
     void neutral() {
-        if (hardManual) { gear = 0; locked = false; twist = 0; shifting = false; queued = 0; return; }
+        if (hardManual) { gear = 0; syncTarget = 0; syncTimer = 0; locked = false; twist = 0; shifting = false; queued = 0; return; }
         if (gear || shifting) { queued = 0; beginShift(0); }
     }
     double gearRpm(int g) const { return wheel * ratio(g) * 60 / (2 * PI); }              // rpm the wheels would ask for
@@ -456,12 +464,18 @@ public:
         t.gear = shifting && swapped ? shiftTo : gear;
         t.starting = ignition && (starter > 0 || rpm() < spec.idle * 0.35);
         t.running = ignition && !t.starting; t.limiter = limiting;
-        t.shifting = shifting; t.clutchSlip = gear > 0 && !shifting && !locked && pedal > 0.03 && ignition;
+        t.shifting = shifting || (hardManual && syncTarget > 0);
+        t.clutchSlip = gear > 0 && !shifting && !locked && pedal > 0.03 && ignition;
         t.slip = slip; t.g = accel / 9.81; t.traction = tcCut > 0.08; t.launch = launchHold; t.automatic = automatic; t.tcOn = tcOn;
         t.hardManual = hardManual; t.engineBlown = engineBlown; t.gearboxBlown = gearboxBlown;
         t.grinding = grindShowT > 0; t.rodKnock = hardManual && !engineBlown && engineHealth < 0.72;
-        t.overheating = overheatingNow; t.coldAbuse = coldAbusing; t.clutchHot = hardManual && clutchTemp >= 240.0;
-        t.engineHealth = engineHealth; t.gearboxHealth = gearboxHealth; t.clutchHealth = clutchHealth; t.clutchTemp = clutchTemp;
+        t.overheating = overheatingNow; t.coldAbuse = coldAbusing;
+        t.clutchHot = hardManual && (clutchSurfC >= 240.0 || clutchTemp >= 210.0);
+        t.clutchDump = hardManual && clutchDumpShowT > 0;
+        t.detonating = detonatingNow; t.oilLow = oilLowNow; t.valveFloat = valveFloatNow;
+        t.engineHealth = engineHealth; t.gearboxHealth = gearboxHealth; t.clutchHealth = clutchHealth;
+        t.clutchTemp = std::max(clutchTemp, clutchSurfC); t.clutchSurfTemp = clutchSurfC;
+        t.oilPressure = oilPressureBar;
         t.failure = lastFailure;
         return t;
     }
@@ -601,6 +615,7 @@ private:
         double trim = 1;                                   // each cylinder is a little different
         double Pcc = PATM;                                 // crankcase pressure (two-stroke)
         double lastPh = 0;
+        double leak = 0;                                   // 0 = sealed, 1 = bent valve / blown ring compression leak
         Pipe   runner;
     };
     struct Header { Pipe pipe; int bank = 0; double U = 0, Ulast = 0; };
@@ -686,14 +701,19 @@ private:
     double shiftT = 0, bite = 1, twist = 0, shaftT = 0, autoWait = 0, userHold = 0, matchedT = 0, flatT = 0, launchAssist = 0;
     // hard manual and mechanical wear
     bool   hardManual = false, engineBlown = false, gearboxBlown = false, poppedOut = false;
-    bool   coldAbusing = false, overheatingNow = false;
-    double engineHealth = 1, gearboxHealth = 1, clutchHealth = 1, clutchTemp = AMBIENT_C;
+    bool   coldAbusing = false, overheatingNow = false, detonatingNow = false, oilLowNow = false, valveFloatNow = false;
+    double engineHealth = 1, gearboxHealth = 1, clutchHealth = 1, clutchTemp = AMBIENT_C, clutchSurfC = AMBIENT_C;
+    double oilPressureBar = 0;
+    bool   clutchDisengaged = true, synchroCrunched = false;
+    double clutchDumpShowT = 0, clutchShockCooldown = 0;
+    double gearShaftW = 0, syncTimer = 0;
+    int    syncTarget = 0;
     int    deadCyls = 0;
     Failure lastFailure = Failure::None;
     Rng    damageRng{0x3c6ef372u};
     double grindEnv = 0, grindFreq = 220, grindPhase = 0, grindShowT = 0;
-    double rodPulse = 0, rodLastDeg = 0, blowBang = 0, blowRattle = 0, wornGearPhase = 0;
-    Biquad grindRes[2], rodRes, blockKnock, blowLow, blowMid;
+    double rodPulse = 0, rodLastDeg = 0, blowBang = 0, blowRattle = 0, wornGearPhase = 0, pingPulse = 0;
+    Biquad grindRes[2], rodRes, blockKnock, blowLow, blowMid, pingRes;
     // car
     double vel = 0, accel = 0, wheel = 0, slip = 0, tyreF = 0, gTop = 1, tcCut = 0, tcHeld = 0, showT = 0;
     bool   tcOn = true;
@@ -821,6 +841,9 @@ private:
         grindRes[0].bandpass(1280, 4.5, SR); grindRes[1].bandpass(2950, 5.5, SR);
         rodRes.bandpass(1850, 5.5, SR); blockKnock.bandpass(680, 3.0, SR);
         blowLow.bandpass(230, 1.8, SR); blowMid.bandpass(1150, 2.5, SR);
+        // First circumferential bore cavity mode for detonation knock: f = 1.84 * c_hot / (pi * bore).
+        const double knockHz = clampd(1.84 * 920.0 / (PI * bore), 2400.0, 8200.0);
+        pingRes.bandpass(knockHz, 8.0, SR);
 
         const double perCycle = spec.kind == Kind::TwoStroke ? 2 : 1;
         const double shown = spec.litres * (spec.kind == Kind::Rotary ? 2 : 1);
@@ -938,20 +961,21 @@ private:
     Shift shiftHardManual(int dir) {
         if (gearboxBlown) {
             triggerGrind(0.85, std::max(omega, 60.0));
-            gear = 0; locked = false; twist = 0;
+            gear = 0; syncTarget = 0; syncTimer = 0; locked = false; twist = 0;
             return Shift::GearboxBroken;
         }
-        const int from = gear;
+        const int from = syncTarget > 0 ? syncTarget : gear;
         int to = std::max(0, std::min(spec.gears, from + dir));
         if (to == from) return Shift::AtEnd;
-        // From neutral while rolling, pick a rev-matched gear when floating, else one that suits road speed.
+        // From neutral while rolling, pick the gear matching the spinning input shaft (floating or double-clutching),
+        // otherwise pick the lowest gear that stays below 85% of redline.
         const double redW = spec.redline * 2 * PI / 60;
         if (from == 0 && to > 0) {
             int matched = 0;
-            if (clutchPedal < 0.20 && vel > 1.0 && pedal < 0.12) {
+            if (vel > 1.0 && (clutchPedal >= 0.55 || pedal < 0.12)) {
                 double best = 0.045;
                 for (int g = 1; g <= spec.gears; ++g) {
-                    const double diff = std::fabs(omega - wheel * ratio(g)) / redW;
+                    const double diff = std::fabs(gearShaftW - wheel * ratio(g)) / redW;
                     if (diff < best) { best = diff; matched = g; }
                 }
             }
@@ -959,6 +983,7 @@ private:
             else while (to < spec.gears && gearRpm(to) > spec.redline * 0.85) ++to;
         }
         if (to == 0) {
+            syncTarget = 0; syncTimer = 0;
             if (clutchPedal >= 0.45 || (std::fabs(shaftT) < 0.28 * peakTorque && pedal < 0.15)) {
                 gear = 0; locked = false; twist = 0; clunk = 5.5;
                 return Shift::Ok;
@@ -971,23 +996,32 @@ private:
             return Shift::Grind;
         }
         const double targetW = wheel * ratio(to);
-        const double relDiff = std::fabs(omega - targetW) / redW;
-        if (clutchPedal >= 0.55) {                                                   // clean clutch shift
-            gear = to; locked = false; twist = 0;
-            clunk = 6.0 + 5.0 * clampd(relDiff, 0, 1);
+        const double shaftDiff = std::fabs(gearShaftW - targetW) / redW;
+        if (clutchPedal >= 0.55) {                                                   // clutch open: synchronizer aligns input shaft
+            if (shaftDiff < 0.020) {                                                 // already speed-matched (e.g. double-clutched!)
+                gear = to; syncTarget = 0; syncTimer = 0; locked = false; twist = 0;
+                clunk = 5.5;
+                return Shift::Ok;
+            }
+            // Pull collar out of current gear and press against target gear's synchronizer cone.
+            gear = 0; locked = false; twist = 0;
+            syncTarget = to; syncTimer = 0; synchroCrunched = false;
+            clunk = 3.5;
             return Shift::Ok;
         }
+        syncTarget = 0; syncTimer = 0;
+        const double relDiff = std::fabs(omega - targetW) / redW;
         if (clutchPedal >= 0.20) {                                                   // rushed half-clutch scrape
             const double sev = 0.35 + 0.65 * relDiff;
             triggerGrind(sev, std::max(std::fabs(omega - targetW), 70.0));
             gearboxHealth = std::max(0.0, gearboxHealth - (0.025 + 0.055 * relDiff));
-            gear = to; locked = false; twist = 0; clunk = 10.0 + 6.0 * relDiff;
+            gear = to; gearShaftW = targetW; locked = false; twist = 0; clunk = 10.0 + 6.0 * relDiff;
             if (gearboxHealth <= 0.0) { gearboxBlown = true; gear = 0; lastFailure = Failure::Gearbox; return Shift::GearboxBroken; }
             return Shift::Grind;
         }
         // Clutchless shift: allowed cleanly only if rolling, off-load and rev-matched ("floating gears").
-        if (vel > 1.0 && relDiff < 0.045 && pedal < 0.12 && std::fabs(shaftT) < 0.25 * peakTorque) {
-            gear = to; locked = false; twist = 0; clunk = 8.0;
+        if (vel > 1.0 && shaftDiff < 0.045 && pedal < 0.12 && std::fabs(shaftT) < 0.25 * peakTorque) {
+            gear = to; gearShaftW = targetW; locked = false; twist = 0; clunk = 8.0;
             return Shift::Ok;
         }
         const double loadFactor = pedal * 0.60 + (vel < 0.5 && omega > 10.0 ? 0.35 : 0.0);
@@ -1003,7 +1037,7 @@ private:
             return Shift::GrindRejected;
         }
         // Slammed into gear without clutch: harsh drivetrain jolt and engine stress.
-        gear = to; locked = false; twist = 0;
+        gear = to; gearShaftW = targetW; locked = false; twist = 0;
         clunk = 15.0 + 10.0 * sev;
         damageEngine(0.03 * sev, Failure::Shock);
         return Shift::Grind;
@@ -1102,8 +1136,62 @@ private:
     }
     void stepHardManual() {
         if (holdRpm) return;
-        clutchTemp = std::max(AMBIENT_C, clutchTemp - (clutchTemp - AMBIENT_C) * 0.045 * DT);
+        // 2-node clutch heat dissipation: friction surface diffuses into bulk steel, bulk cools to air.
+        const double surfC = std::max(35.0, peakTorque * 0.22);
+        const double bulkC = std::max(180.0, peakTorque * 4.2);
+        const double conduct = (clutchSurfC - clutchTemp) * (surfC / 1.8) * DT;
+        clutchSurfC = clampd(clutchSurfC - conduct / surfC, AMBIENT_C, 650.0);
+        const double airCool = 1.0 + 1.5 * clampd(vel / 30.0, 0.0, 1.0);
+        clutchTemp = clampd(clutchTemp + conduct / bulkC - (clutchTemp - AMBIENT_C) * (airCool / 22.0) * DT, AMBIENT_C, 500.0);
         if (grindShowT > 0) grindShowT = std::max(0.0, grindShowT - DT);
+        if (clutchDumpShowT > 0) clutchDumpShowT = std::max(0.0, clutchDumpShowT - DT);
+        if (clutchShockCooldown > 0) clutchShockCooldown = std::max(0.0, clutchShockCooldown - DT);
+
+        // Gearbox input shaft and synchronizer cone dynamics.
+        const double redW = spec.redline * 2 * PI / 60;
+        if (gear > 0 && !gearboxBlown) {
+            gearShaftW = wheel * ratio(gear);
+            syncTarget = 0; syncTimer = 0;
+        } else {
+            const double clamp = 1.0 - smooth01((clutchPedal - 0.10) / 0.72);
+            if (clamp > 0.02) gearShaftW += (omega - gearShaftW) * std::min(1.0, 40.0 * clamp * DT);
+            const double oilDrag = 0.35 + 0.65 * coldFraction(oilTempC);
+            gearShaftW = std::max(0.0, gearShaftW * (1.0 - oilDrag * DT));
+            if (syncTarget > 0) {
+                syncTimer += DT;
+                const double targetW = wheel * ratio(syncTarget);
+                const double dSync = targetW - gearShaftW;
+                if (clutchPedal < 0.45) {                                            // released clutch before synchro finished!
+                    const double rel = std::fabs(dSync) / redW;
+                    triggerGrind(0.45 + rel, std::max(std::fabs(dSync), 80.0));
+                    gearboxHealth = std::max(0.0, gearboxHealth - (0.03 + 0.06 * rel));
+                    if (gearboxHealth <= 0.0) {
+                        gearboxBlown = true; gear = 0; syncTarget = 0; lastFailure = Failure::Gearbox;
+                    } else {
+                        gear = syncTarget; gearShaftW = targetW; syncTarget = 0;
+                        locked = false; twist = 0; clunk = 11.0;
+                    }
+                    syncTimer = 0;
+                } else {
+                    const double jShaft = std::max(0.002, 0.065 * spec.inertia);
+                    const double syncT = std::max(10.0, peakTorque * 0.14) * (0.25 + 0.75 * gearboxHealth);
+                    const double maxStep = (syncT / jShaft) * DT;
+                    gearShaftW += clampd(dSync, -maxStep, maxStep);
+                    // Worn synchronizer cone notches/crunches on big speed mismatches unless double-clutched.
+                    if (!synchroCrunched && gearboxHealth < 0.45 && std::fabs(dSync) > 0.13 * redW) {
+                        synchroCrunched = true;
+                        triggerGrind(0.32 * (1.0 - gearboxHealth), std::fabs(dSync));
+                        gearboxHealth = std::max(0.0, gearboxHealth - 0.015 * (0.45 - gearboxHealth));
+                    }
+                    if (std::fabs(targetW - gearShaftW) < 0.015 * redW || syncTimer > 0.22) {
+                        gear = syncTarget; gearShaftW = targetW; syncTarget = 0;
+                        locked = false; twist = 0;
+                        clunk = 5.5 + 3.0 * clampd(syncTimer * 8.0, 0.0, 1.0);
+                        syncTimer = 0;
+                    }
+                }
+            }
+        }
         const double ratioRed = rpm() / spec.redline;
 
         // Sustained redline or limiter abuse without airflow pushes coolant above normal operating temp.
@@ -1116,11 +1204,32 @@ private:
             if (net > 0 || tempC > OPERATING_C) tempC = clampd(tempC + net * 1.4 * DT, OPERATING_C, 132.0);
         }
 
-        // Mechanical over-rev (money-shift): wheels force the crank past redline.
+        // Oil shear heating under high load/RPM and hydrodynamic oil pressure from pump speed, viscosity and bearing clearance.
+        if (oilTempC >= OPERATING_C - 1.0 || tempC > OPERATING_C + 2.0) {
+            const double oilHeat = (ratioRed * ratioRed * (0.4 + 0.6 * thr) + (1.0 - engineHealth) * 0.6) * 1.5;
+            const double oilCool = 0.45 + 1.1 * clampd(vel / 35.0, 0.0, 1.0);
+            const double targetOil = clampd(tempC + 12.0 * clampd(oilHeat - oilCool, -0.5, 2.5), OPERATING_C, 145.0);
+            oilTempC += (targetOil - oilTempC) * DT / 14.0;
+        }
+        const double visc = clampd(1.65 - 0.0095 * (oilTempC - AMBIENT_C), 0.32, 1.65);
+        const double pump = smooth01(rpm() / (spec.idle * 0.85)) * (1.2 + 3.8 * smooth01(rpm() / (spec.redline * 0.55)));
+        const double clearance = 0.42 + 0.58 * engineHealth;
+        oilPressureBar = (omega > 2.0 && !engineBlown) ? clampd(pump * visc * clearance, 0.0, 6.5) : 0.0;
+        oilLowNow = !engineBlown && ignition && ratioRed > 0.35 && oilPressureBar < 1.8 && oilTempC > 115.0;
+        if (oilLowNow) {
+            damageEngine(0.045 * clampd((1.8 - oilPressureBar) / 1.2, 0.0, 1.5) * ratioRed * DT, Failure::Overheat);
+        }
+
+        // Mechanical over-rev (money-shift): valvetrain float above 1.07x, piston-to-valve contact above 1.18x.
+        valveFloatNow = !engineBlown && ratioRed > 1.07;
         if (!engineBlown && ratioRed > 1.05) {
             const double over = ratioRed - 1.05;
             const double rate = 0.35 * over + 8.0 * over * over + 35.0 * over * over * over;
             damageEngine(rate * DT, Failure::OverRev);
+            if (!engineBlown && ratioRed > 1.18 && engineHealth < 0.82 && cyls.size() > 1 && deadCyls == 0) {
+                cyls[0].fires = false; cyls[0].leak = 0.85; deadCyls = 1;
+                clunk = std::max(clunk, 15.0);
+            }
         }
 
         // Revving hard on cold oil accelerates bearing and piston wear.
@@ -1138,14 +1247,38 @@ private:
             damageEngine(0.055 * hot * hot * DT, Failure::Overheat);
         }
 
-        // Severe engine damage knocks out individual cylinders so the engine visibly and audibly limps.
+        // Lugging / pre-ignition detonation: high throttle in a tall gear at low RPM on petrol engines.
+        const double lugCeil = std::min(spec.redline * 0.33, std::max(spec.idle * 2.1, spec.redline * 0.28));
+        const bool lugZone = !spec.diesel && !plain && !engineBlown && ignition && gear >= 3
+                             && thr > 0.72 && rpm() > spec.idle * 0.75 && rpm() < lugCeil;
+        const double boostRisk = spec.boostBar > 0 ? 0.55 * (boost / (spec.boostBar * 1e5)) + 0.35 : 0.0;
+        const double compRisk = clampd((spec.compression - 8.5) / 4.0, 0.25, 1.2);
+        const double heatRisk = 1.0 + 0.8 * smooth01((tempC - 98.0) / 18.0);
+        const double lugFactor = lugZone
+            ? clampd((thr - 0.72) / 0.28, 0.0, 1.0)
+              * clampd((lugCeil - rpm()) / std::max(300.0, lugCeil - spec.idle), 0.0, 1.0)
+              * (compRisk + boostRisk) * heatRisk
+            : 0.0;
+        detonatingNow = lugFactor > 0.22;
+        if (detonatingNow) {
+            damageEngine(0.018 * lugFactor * DT, Failure::Knock);
+            if (damageRng.uni() < DT * rpm() / 60.0 * static_cast<double>(cyls.size()) * 0.45 * clampd(lugFactor, 0.3, 1.5)) {
+                pingPulse += (0.55 + 0.65 * damageRng.uni()) * clampd(lugFactor, 0.3, 1.6);
+            }
+        }
+
+        // Severe engine damage knocks out individual cylinders with real compression blowby.
         const int nCyl = static_cast<int>(cyls.size());
         if (!engineBlown && nCyl > 1) {
             int wantDead = 0;
             if (engineHealth < 0.38) wantDead = 1;
             if (engineHealth < 0.18 && nCyl >= 4) wantDead = 2;
             if (engineHealth < 0.08 && nCyl >= 6) wantDead = 3;
-            while (deadCyls < wantDead) { cyls[deadCyls].fires = false; ++deadCyls; }
+            while (deadCyls < wantDead) {
+                cyls[deadCyls].fires = false;
+                cyls[deadCyls].leak = std::max(cyls[deadCyls].leak, 0.72);
+                ++deadCyls;
+            }
         }
 
         // A badly worn gearbox can pop out of gear into neutral under heavy torque.
@@ -1363,6 +1496,12 @@ private:
     void compress(Cylinder& c, double Vn, double ph, double dTheta, double under, double& torque, double& knock) {
         const double P0 = c.P, r = (Vn - c.V) / Vn;
         c.P *= 1 - GAM * r + 0.5 * GAM * (GAM - 1) * r * r;
+        if (hardManual && c.leak > 0) {                                             // bent valve / blown ring compression blowby
+            const double bleed = std::min(0.45, 32.0 * c.leak * DT);
+            const double pNew = std::max(3000.0, c.P + (PATM - c.P) * bleed);
+            c.m = std::max(1e-7, c.m * (pNew / std::max(c.P, 3000.0)));
+            c.P = pNew;
+        }
         double dq = burnHeat(c, ph);
         fuelHeat += dq;
         c.T = c.P * Vn / (c.m * RGAS);
@@ -1765,10 +1904,13 @@ private:
     // The clutch is a friction plate in series with a springy driveline. It locks once both
     // sides turn together, and slips when asked for more torque than it is clamped for.
     double clutchTorque() {
-        if (gear == 0 || (hardManual && gearboxBlown)) { twist = shaftT = 0; locked = false; return 0; }
+        if (gear == 0 || (hardManual && gearboxBlown)) { twist = shaftT = 0; locked = false; clutchDisengaged = true; return 0; }
         const double idleW = spec.idle * 2 * PI / 60, redW = spec.redline * 2 * PI / 60;
         const double wg = wheel * ratio(gear), d = omega - wg;
-        double engage = bite * (1 - smooth01(clutchPedal * 1.15));
+        double engage = hardManual
+            ? bite * (1.0 - smooth01((clutchPedal - 0.10) / 0.72))                       // free play + progressive diaphragm bite zone
+            : bite * (1 - smooth01(clutchPedal * 1.15));
+        if (hardManual && engage < 0.08) clutchDisengaged = true;
         if (locked && !shifting && (wg < idleW * 0.90 || (pedal < 0.03 && wg < idleW * 1.12))) locked = false;
         if (!locked) {
             // The automatic slips its clutch like a torque converter. With stalling off, the manual
@@ -1781,10 +1923,12 @@ private:
             const bool spin = launchAssist > 0 && slip > 0.3;                    // locked to spinning wheels, the revs would drop with them
             if (!spin && std::fabs(d) < 0.012 * redW && wg > idleW * 1.15 && bite > 0.9 && clutchPedal < 0.1) locked = true;
         }
-        double cap = peakTorque * 2.3 * engage * std::sqrt(engage);
+        double cap = hardManual
+            ? peakTorque * 2.15 * engage * std::sqrt(engage) * (locked ? 1.12 : 1.0)    // static friction > kinetic friction
+            : peakTorque * 2.3 * engage * std::sqrt(engage);
         if (hardManual) {
-            const double fade = 1.0 - 0.65 * smooth01((clutchTemp - 240.0) / 180.0);
-            const double worn = clutchHealth <= 0.01 ? 0.08 : 0.15 + 0.85 * clutchHealth;
+            const double fade = 1.0 - 0.72 * smooth01((clutchSurfC - 250.0) / 200.0);
+            const double worn = clutchHealth <= 0.01 ? 0.06 : 0.14 + 0.86 * clutchHealth;
             cap *= fade * worn;
         }
         if (cap < 1e-6) { twist = shaftT = 0; return 0; }
@@ -1795,16 +1939,50 @@ private:
         if (slipping) {
             Ts = Ts > 0 ? cap : -cap;
             twist = (Ts - C * d) / K;
-            if (hardManual && (clutchTemp > 220.0 || clutchHealth < 0.5)) locked = false;
+            if (hardManual && (clutchSurfC > 230.0 || clutchHealth < 0.5)) locked = false;
         }
-        if (hardManual && std::fabs(d) > 1.0) {
-            const double slipPower = std::fabs(Ts * d);
-            const double thermalCap = std::max(150.0, peakTorque) * 3.5;
-            clutchTemp = clampd(clutchTemp + slipPower / thermalCap * DT, AMBIENT_C, 500.0);
-            if (clutchTemp > 220.0) {
-                const double heatStress = clampd((clutchTemp - 220.0) / 180.0, 0.0, 2.0);
-                clutchHealth = std::max(0.0, clutchHealth - 0.05 * heatStress * (slipPower / (thermalCap * 10.0)) * DT);
+        if (hardManual) {
+            const double refT = std::max(100.0, peakTorque);
+            if (std::fabs(d) > 1.0) {
+                const double slipPower = std::fabs(Ts * d);
+                const double surfC = std::max(35.0, peakTorque * 0.22);
+                clutchSurfC = clampd(clutchSurfC + slipPower / surfC * DT, AMBIENT_C, 650.0);
+                // Archard abrasive + thermal-softening wear above friction material PV limit.
+                const double pv = slipPower / (refT * 180.0);
+                const double overPv = std::max(0.0, pv - 1.20);
+                const double thermalAmp = 1.0 + 5.0 * smooth01((clutchSurfC - 190.0) / 140.0)
+                                        + 7.0 * smooth01((clutchSurfC - 310.0) / 140.0);
+                const double wear = (slipPower / (refT * 12000.0)) * (0.01 + 3.5 * overPv * overPv) * thermalAmp * DT;
+                clutchHealth = std::max(0.0, clutchHealth - wear);
                 if (clutchHealth <= 0.01 && lastFailure == Failure::None) lastFailure = Failure::Clutch;
+            }
+            // S-N cubic gear-tooth fatigue when driveline torque spikes past tooth endurance limit.
+            const double torqueRatio = std::fabs(Ts) / refT;
+            if (torqueRatio > 1.55) {
+                const double ov = torqueRatio - 1.55;
+                gearboxHealth = std::max(0.0, gearboxHealth - 0.55 * ov * ov * ov * DT);
+                if (gearboxHealth <= 0.0 && !gearboxBlown) {
+                    gearboxBlown = true; gear = 0; locked = false; twist = 0;
+                    lastFailure = Failure::Gearbox; triggerGrind(1.1, std::max(omega, 120.0));
+                }
+            }
+            // Violent clutch dump / powershift impact on re-engagement with high RPM delta & load.
+            const bool gentlePullAway = vel < 2.5 && omega < idleW + 0.32 * (redW - idleW);
+            if (clutchDisengaged && engage > 0.60) {
+                clutchDisengaged = false;
+                const double relSlip = std::fabs(d) / redW;
+                if (!gentlePullAway && clutchShockCooldown <= 0 && relSlip > 0.16 && (pedal > 0.45 || relSlip > 0.32)) {
+                    const double shock = clampd((relSlip - 0.12) * (0.5 + 1.2 * pedal) * std::max(0.8, torqueRatio), 0.2, 2.2);
+                    clunk = std::max(clunk, 10.0 + 9.0 * shock);
+                    gearboxHealth = std::max(0.0, gearboxHealth - 0.020 * shock);
+                    clutchHealth = std::max(0.0, clutchHealth - 0.045 * shock);
+                    if (shock > 0.45) clutchDumpShowT = 0.70;
+                    clutchShockCooldown = 0.25;
+                    if (gearboxHealth <= 0.0 && !gearboxBlown) {
+                        gearboxBlown = true; gear = 0; locked = false; twist = 0;
+                        lastFailure = Failure::Gearbox; triggerGrind(1.1, std::max(omega, 120.0));
+                    }
+                }
             }
         }
         shaftT = Ts;
@@ -1928,6 +2106,14 @@ private:
             const double l = 0.35 + clampd(std::fabs(shaftT) / peakTorque, 0, 1);
             y += (std::sin(wornGearPhase) + 0.5 * std::sin(2 * wornGearPhase) + 0.25 * damageRng.bi())
                * boxWear * l * 0.055 * clampd(vel / 20.0, 0, 1);
+        }
+        if (pingPulse > 1e-4) {                                                     // bore-mode detonation ping
+            pingPulse -= pingPulse * DT * 1600.0;
+            y += 0.32 * pingRes.run(pingPulse * (0.65 + 0.55 * damageRng.bi()));
+        }
+        if (valveFloatNow && omega > 10.0) {                                        // valvetrain bounce clatter above redline
+            if (damageRng.uni() < DT * rpm() / 30.0) rodPulse += 0.45 * (0.5 + damageRng.uni());
+            y += 0.14 * grindRes[1].run(rodPulse * damageRng.bi());
         }
         if (blowBang > 1e-4 || blowRattle > 1e-4) {
             blowBang -= blowBang * DT * 18.0;
@@ -3929,9 +4115,13 @@ static int runInteractive() {
                       s.propeller ? "none" : (autoOn ? "auto-drive" : autoGear ? "automatic" : hardManualOpt ? "hard manual" : "manual"),
                       traction ? "on" : "off", (stallOpt || hardManualOpt) ? "on" : "off", micName(studio.mic), studio.volume * 100);
         put(line);
-        const char* doing = overRev ? "\x1b[1;38;5;196mOVER-REV!\x1b[0m"
+        const char* doing = t.valveFloat ? "\x1b[1;38;5;196mVALVE FLOAT!\x1b[0m"
+                          : overRev ? "\x1b[1;38;5;196mOVER-REV!\x1b[0m"
                           : t.overheating ? "\x1b[1;38;5;196mOVERHEATING!\x1b[0m"
+                          : t.oilLow ? "\x1b[1;38;5;196mOIL PRESSURE LOW!\x1b[0m"
                           : t.grinding ? "\x1b[1;38;5;196mGEAR GRIND!\x1b[0m"
+                          : t.clutchDump ? "\x1b[1;38;5;214mCLUTCH DUMP!\x1b[0m"
+                          : t.detonating ? "\x1b[1;38;5;214mKNOCK (LUGGING)\x1b[0m"
                           : t.coldAbuse ? "\x1b[1;38;5;214mCOLD REV!\x1b[0m"
                           : t.rodKnock ? "\x1b[1;38;5;214mROD KNOCK\x1b[0m"
                           : t.clutchHot ? "\x1b[1;38;5;214mCLUTCH HOT\x1b[0m"
@@ -3958,12 +4148,13 @@ static int runInteractive() {
             const int cltPct = static_cast<int>(std::lround(t.clutchHealth * 100));
             const int oilT = static_cast<int>(std::lround(t.oilTempC));
             const int cltT = static_cast<int>(std::lround(t.clutchTemp));
-            const int oilCol = oilT >= 105 ? 196 : oilT < 55 ? 75 : oilT < WARM_C ? 214 : 78;
+            const int oilCol = oilT >= 118 ? 196 : oilT < 55 ? 75 : oilT < WARM_C ? 214 : 78;
+            const int pCol = t.oilLow ? 196 : t.oilPressure < 1.0 && t.running ? 214 : 250;
             const int cltCol = cltT >= 280 ? 196 : cltT >= 180 ? 214 : 250;
             std::snprintf(line, sizeof line,
-                          "  \x1b[38;5;245mhealth\x1b[0m  \x1b[38;5;245meng\x1b[0m \x1b[1;38;5;%dm%3d%%\x1b[0m  \x1b[38;5;245mbox\x1b[0m \x1b[1;38;5;%dm%3d%%\x1b[0m  \x1b[38;5;245mclt\x1b[0m \x1b[1;38;5;%dm%3d%%\x1b[0m  \x1b[38;5;245moil\x1b[0m \x1b[1;38;5;%dm%d\u00B0C\x1b[0m  \x1b[38;5;245mclutch\x1b[0m \x1b[1;38;5;%dm%d\u00B0C\x1b[0m",
+                          "  \x1b[38;5;245meng\x1b[0m \x1b[1;38;5;%dm%3d%%\x1b[0m  \x1b[38;5;245mbox\x1b[0m \x1b[1;38;5;%dm%3d%%\x1b[0m  \x1b[38;5;245mclt\x1b[0m \x1b[1;38;5;%dm%3d%%\x1b[0m  \x1b[38;5;245moil\x1b[0m \x1b[1;38;5;%dm%d\u00B0C\x1b[0m \x1b[38;5;%dm%.1fb\x1b[0m  \x1b[38;5;245mclutch\x1b[0m \x1b[1;38;5;%dm%d\u00B0C\x1b[0m",
                           hpColor(t.engineHealth), engPct, hpColor(t.gearboxHealth), boxPct, hpColor(t.clutchHealth), cltPct,
-                          oilCol, oilT, cltCol, cltT);
+                          oilCol, oilT, pCol, t.oilPressure, cltCol, cltT);
             put(line);
         } else {
             put("");
